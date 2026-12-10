@@ -3,20 +3,25 @@
 require "yaml"
 require "json"
 require "base64"
-require "cgi"
-require "faraday"
+require "securerandom"
 require "colorize"
 require "async"
+require "async/barrier"
+require "async/queue"
+require "async/semaphore"
 require "async/http/endpoint"
 require "async/websocket/client"
 
 require_relative "./allowed_paths"
+require_relative "./request_target"
+require_relative "./local_app"
 
 module Socket2Me
   # Request headers that must never be forwarded to the local server. Host is
-  # rewritten by Faraday; hop-by-hop headers are connection-specific; and the
-  # X-Forwarded-*/X-Real-Ip/X-S2M-Username values are attacker-controllable over
-  # the public tunnel, so a local app must not be able to trust them via us.
+  # set by Net::HTTP to the local server; hop-by-hop headers are
+  # connection-specific; and the X-Forwarded-*/X-Real-Ip/X-S2M-Username values
+  # are attacker-controllable over the public tunnel, so a local app must not be
+  # able to trust them via us.
   STRIPPED_REQUEST_HEADERS = %w[
     host
     content-length
@@ -35,7 +40,20 @@ module Socket2Me
     x-s2m-username
   ].freeze
 
+  # The client. One reactor (the `Async do` block in #run) runs everything as
+  # fibers on a single thread:
+  #
+  # - the main fiber connects, authenticates and reads messages from the server;
+  # - a writer fiber is the only one that writes to the connection — everything
+  #   else puts its message on a queue;
+  # - a heartbeat fiber queues a ping every few seconds;
+  # - each incoming request gets a fiber of its own, so a slow response from the
+  #   local app does not hold up the requests behind it;
+  # - a stop fiber waits on a pipe that the Ctrl-C handler writes to.
   class Client
+    HEARTBEAT_SECONDS = 15
+    HTTP_METHOD = /\A[A-Z]{1,32}\z/
+
     def initialize(verbose: false, config_path: File.expand_path("../config/client.yml", __dir__))
       @config = YAML.load_file(config_path)
       @verbose = verbose
@@ -46,6 +64,10 @@ module Socket2Me
       @websocket_url = "#{websocket_scheme}://#{@server_host}/ws"
       @local = @config.fetch("local")
       @allowed_paths = AllowedPaths.new(@local.fetch("allowed_paths", []))
+      @local_app = LocalApp.new(@local)
+      # How many requests may be in flight to the local app at once. Further
+      # ones wait their turn.
+      @max_concurrent_requests = Integer(@local.fetch("max_concurrent_requests", 10))
     end
 
     # Default to encrypted wss. Only fall back to plaintext ws for a loopback
@@ -63,13 +85,49 @@ module Socket2Me
 
     def run
       @stop = false
-      @connection = nil
-      @heartbeat = nil
-      @reactor_task = nil
       @stop_reader, @stop_writer = IO.pipe
+      print_banner
 
+      # A signal handler may not take locks, so it cannot safely call into the
+      # reactor. It only writes to a pipe; the stop fiber below is waiting on
+      # the other end and does the real shutdown from inside the reactor. A
+      # second Ctrl-C, if the first did not get us out, exits immediately.
+      Signal.trap("INT") do
+        exit!(130) if @stop
+
+        print "\nClosing connection...".green
+        request_stop
+      end
+
+      Async do |task|
+        task.async do
+          @stop_reader.read
+          task.stop
+        end
+
+        backoff = 1
+        until @stop
+          begin
+            connect_and_serve { backoff = 1 }
+          rescue StandardError => e
+            puts "Error: #{e.message}".red.bold unless @stop
+          end
+          break if @stop
+
+          puts "Backing off for #{backoff} seconds"
+          sleep(backoff)
+          backoff = [backoff * 2, 30].min
+        end
+      end
+
+      puts "Later, tater!".green.bold
+    end
+
+    private
+
+    def print_banner
       puts "Socket2Me Client Initializing...".green.bold
-      puts "  Passthrough:     ".blue.bold + "https://#{@server_host}/" + "  ➤  ".yellow + "#{@local.fetch("protocol")}://#{@local.fetch("host")}:#{@local.fetch("port")}/"
+      puts "  Passthrough:     ".blue.bold + "https://#{@server_host}/" + "  ➤  ".yellow + @local_app.url_for("/")
       puts "  Allowed Paths:   ".blue.bold + @local.fetch("allowed_paths", []).join(", ")
       if @allowed_paths.empty?
         puts "\n"
@@ -77,257 +135,191 @@ module Socket2Me
         puts "  Add regex patterns under local.allowed_paths in config/client.yml.".red
       end
       puts "\n"
-
-      Signal.trap("INT") do
-        gracefully_exit
-      end
-
-      Async do |task|
-        @reactor_task = task
-        @backoff = 1
-
-        # Monitor for stop signal
-        task.async do
-          @stop_reader.read
-          cleanup
-          task.stop
-        end
-
-        until @stop
-          endpoint = Async::HTTP::Endpoint.parse(@websocket_url, alpn_protocols: ["http/1.1"])
-          begin
-            Async::WebSocket::Client.connect(endpoint) do |connection|
-              @connection = connection
-              authenticate
-              # Reset backoff once we're connected and authenticated so a brief
-              # drop after a long healthy session doesn't inherit a large delay.
-              @backoff = 1
-
-              # Heartbeat (start after successful auth)
-              @heartbeat = task.async do |heartbeat_task|
-                until @stop
-                  begin
-                    @connection.write(JSON.dump(type: "ping", id: SecureRandom.uuid, at: Time.now.to_i))
-                    @connection.flush
-                    heartbeat_task.sleep 15
-                  rescue StandardError
-                    break if @stop
-
-                    raise
-                  end
-                end
-              end
-
-              # Main message loop
-              while (raw = @connection.read)
-                break if @stop
-
-                msg = JSON.parse(raw)
-                case msg["type"]
-                when "request"
-                  handle_request(msg)
-                when "ping"
-                  puts "Received ping: #{msg}"
-                  @connection.write(JSON.dump(type: "pong", id: msg["id"]))
-                  @connection.flush
-                when "ready"
-                  # Should not receive another ready message
-                  puts "Unexpected ready message: #{msg}"
-                when "pong"
-                  # ignore for now
-                when "error"
-                  puts "ERROR: #{msg['message']}".red.bold
-                  @stop = true
-                  raise
-                else
-                  puts "Received unknown message: #{msg}"
-                end
-              end
-            ensure
-              cleanup
-            end
-          rescue StandardError => e
-            cleanup
-            break if @stop
-
-            puts "Error: #{e.message}".red.bold
-            puts "Backing off for #{@backoff} seconds"
-            task.sleep(@backoff)
-            @backoff = [@backoff * 2, 30].min
-          end
-        end
-      end
     end
 
-    private
+    # Safe to call from the signal handler and from inside the reactor.
+    def request_stop
+      return if @stop
 
-    def cleanup
-      @heartbeat&.stop
-      @connection&.close
-      @connection = nil
-      @heartbeat = nil
-    end
-
-    def gracefully_exit
-      print "\nClosing connection...".green
       @stop = true
-      # Signal the stop pipe (safe from trap context)
       @stop_writer.write("stop")
       @stop_writer.close
-      puts "Later, tater!".green.bold
     end
 
-    def authenticate
+    # Connects, authenticates and then serves until the connection ends. Yields
+    # once authenticated, so the caller can reset its reconnect backoff.
+    def connect_and_serve
+      endpoint = Async::HTTP::Endpoint.parse(@websocket_url, alpn_protocols: ["http/1.1"])
+      Async::WebSocket::Client.connect(endpoint) do |connection|
+        return unless authenticate(connection)
+
+        yield
+        serve(connection)
+      end
+    end
+
+    # Returns true once the server has accepted us. Any other answer is final:
+    # retrying with the same credentials would not help, so the client stops.
+    def authenticate(connection)
       print "Connecting...\r"
-      @connection.write(JSON.dump({
-        type: "ready",
-        username: @username,
-        token: @token,
-      }))
-      @connection.flush
+      connection.write(JSON.dump(type: "ready", username: @username, token: @token))
+      connection.flush
 
-      auth_response = @connection.read
-      auth_msg = JSON.parse(auth_response)
+      reply = connection.read
+      message = reply ? JSON.parse(reply) : {}
 
-      case auth_msg.transform_keys(&:to_sym)
-      in { type: "error", message: "unauthorized" }
-        puts "Authorization failed. Please check your credentials in config/client.yml".red.bold
-        gracefully_exit
-      in { type: "error", message: message }
-        puts "ERROR: #{message}".red.bold
-        gracefully_exit
+      case message.transform_keys(&:to_sym)
       in { type: "ready" }
         puts "Connection established to #{@websocket_url} as #{@username}"
         puts "Ready for requests! ".green.bold + "(ctrl-c to exit)\n"
+        return true
+      in { type: "error", message: "unauthorized" }
+        puts "Authorization failed. Please check your credentials in config/client.yml".red.bold
+      in { type: "error", message: reason }
+        puts "ERROR: #{reason.inspect}".red.bold
       else
-        puts "Unexpected auth response: #{auth_msg}".red.bold
-        gracefully_exit
+        puts "Unexpected auth response: #{message.inspect}".red.bold
       end
+
+      request_stop
+      false
     end
 
-    def local_connection
-      protocol, host, port = @local.fetch_values("protocol", "host", "port")
-      options = @local.slice("ssl") || {}
-      @local_connection ||= Faraday.new("#{protocol}://#{host}:#{port}", options) do |conn|
-        # Bound how long a slow/hung local server can tie up a request. The
-        # server gives up at 30s; keep the forward timeout at or below that.
-        conn.options.open_timeout = Integer(@local.fetch("open_timeout", 5))
-        conn.options.timeout = Integer(@local.fetch("timeout", 30))
+    def serve(connection)
+      outbound = Async::Queue.new
+      # Everything started here belongs to this connection and is stopped with it.
+      barrier = Async::Barrier.new
+      requests = Async::Semaphore.new(@max_concurrent_requests, parent: barrier)
+
+      # The only fiber that writes to the connection. If a write fails the
+      # connection is dead, so close it: that ends the read loop below and the
+      # client reconnects.
+      barrier.async do
+        while (data = outbound.dequeue)
+          connection.write(data)
+          connection.flush
+        end
+      rescue StandardError
+        connection.close
       end
+
+      barrier.async do
+        loop do
+          outbound.enqueue(JSON.dump(type: "ping", id: SecureRandom.uuid, at: Time.now.to_i))
+          sleep HEARTBEAT_SECONDS
+        end
+      end
+
+      while (raw = connection.read)
+        message = JSON.parse(raw)
+        case message["type"]
+        when "request"
+          # Waits here when max_concurrent_requests are already in flight.
+          requests.async { outbound.enqueue(JSON.dump(respond_to(message))) }
+        when "ping"
+          outbound.enqueue(JSON.dump(type: "pong", id: message["id"]))
+        when "pong"
+          # ignore for now
+        when "error"
+          puts "ERROR: #{message["message"].inspect}".red.bold
+          request_stop
+          break
+        else
+          puts "Received unknown message type: #{message["type"].inspect}"
+        end
+      end
+    ensure
+      barrier&.stop
     end
 
-    def handle_request(msg)
-      path = msg["path"]
-      id = msg["id"]
-      return unless validate_path(path, id)
+    # Handles one request from the server and returns the response message to
+    # send back. It never raises: whatever goes wrong becomes a response, so the
+    # caller on the internet is not left waiting.
+    def respond_to(message)
+      id = message["id"]
+      target = message["path"]
+      return deny(id, target) unless allowed?(target)
 
-      method = msg["method"].to_s.downcase
-      body = Base64.decode64(msg["body_b64"].to_s)
-      headers = sanitize_headers(msg["headers"])
+      method = message["method"].to_s.upcase
+      return error_response(id, 400, "method not supported") unless method.match?(HTTP_METHOD)
 
-      # Optionally tell the local app its public-facing host/scheme. Faraday sets
-      # the Host header to the local server (from `local`), which is what apps
-      # that route by host (vhosts) need — but it hides the real public host.
-      # With `forward_host: true`, also send the standard X-Forwarded-* headers so
-      # the app can build absolute URLs (OAuth discovery, redirects) that point
-      # back at the tunnel instead of the local host.
-      if @local.fetch("forward_host", false)
-        headers["X-Forwarded-Host"] = @server_host
-        headers["X-Forwarded-Proto"] = "https"
-      end
+      body = Base64.strict_decode64(message["body_b64"].to_s)
+      headers = local_headers(message["headers"])
 
-      puts "Handling request: ".blue + method.upcase.yellow.bold + " " + local_connection.build_url(path).to_s.yellow
+      puts "Handling request: ".blue + method.yellow.bold + " " + @local_app.url_for(target).yellow
+      print_exchange("Request", headers, body) if @verbose
 
-      if @verbose
-        puts ""
-        puts ("=" * 60).green
-        puts "Request Headers".green
-        puts ("=" * 60).green
-        pp headers
-        puts ("=" * 60).green
-        puts "Request Body".green
-        puts ("=" * 60).green
-        pp body
-        puts "\n"
-      end
+      response = @local_app.call(method: method, target: target, headers: headers, body: body)
+      print_exchange("Response", { status: response.status, headers: response.headers }, response.body) if @verbose
 
-      response = local_connection.run_request(method.to_sym, path, body.empty? ? nil : body, headers)
-      resp_body = response.body.to_s
-      payload = {
+      {
         type: "response",
         id: id,
         status: response.status,
         headers: response.headers,
-        body_b64: Base64.strict_encode64(resp_body)
+        body_b64: Base64.strict_encode64(response.body),
       }
-      if @verbose
-        puts ("=" * 60).green
-        puts "Response Headers".green
-        puts ("=" * 60).green
-        pp payload.slice(:status, :headers)
-        puts ("=" * 60).green
-        puts "Response Body".green
-        puts ("=" * 60).green
-        puts resp_body
-        puts "\n\n"
-      end
-      @connection.write(JSON.dump(payload))
-      @connection.flush
+    rescue LocalApp::ResponseTooLarge
+      puts "ERROR: response from the local app is too large to relay".red.bold
+      error_response(id, 502, "response too large")
     rescue StandardError => e
-      puts "ERROR: #{e.message}".red.bold
-      err = {
+      # The detail stays here. The caller is anyone on the internet, and the
+      # message would tell them the local host and port.
+      puts "ERROR: #{e.class}: #{e.message}".red.bold
+      error_response(id, 502, "local app unavailable")
+    end
+
+    def allowed?(target)
+      RequestTarget.problem(target).nil? && @allowed_paths.allow?(target)
+    end
+
+    def deny(id, target)
+      reason = RequestTarget.problem(target)
+      # inspect: the target came from the internet and is about to be printed
+      # to a terminal.
+      puts "Path not allowed: ".red.bold + target.inspect.red + (reason ? " (#{reason})".red : "")
+      error_response(id, 403, "path not allowed")
+    end
+
+    def error_response(id, status, error)
+      {
         type: "response",
         id: id,
-        status: 502,
-        headers: {"Content-Type"=>"application/json"},
-        body_b64: Base64.strict_encode64(JSON.dump(error: e.message)),
+        status: status,
+        headers: { "content-type" => "application/json" },
+        body_b64: Base64.strict_encode64(JSON.dump(error: error)),
       }
-      @connection.write(JSON.dump(err))
-      @connection.flush
     end
 
-    def sanitize_headers(headers)
-      (headers || {}).reject { |k, _| STRIPPED_REQUEST_HEADERS.include?(k.to_s.downcase) }
+    # The caller's headers, minus the ones in STRIPPED_REQUEST_HEADERS.
+    def local_headers(headers)
+      forwarded = (headers.is_a?(Hash) ? headers : {}).select do |name, value|
+        name.is_a?(String) && value.is_a?(String) && !STRIPPED_REQUEST_HEADERS.include?(name.downcase)
+      end
+
+      # Optionally tell the local app its public-facing host/scheme. The Host
+      # header names the local server (from `local`), which is what apps that
+      # route by host (vhosts) need — but it hides the real public host. With
+      # `forward_host: true`, also send the standard X-Forwarded-* headers so
+      # the app can build absolute URLs (OAuth discovery, redirects) that point
+      # back at the tunnel instead of the local host.
+      if @local.fetch("forward_host", false)
+        forwarded["X-Forwarded-Host"] = @server_host
+        forwarded["X-Forwarded-Proto"] = "https"
+      end
+
+      forwarded
     end
 
-    # Reject anything that could let an allowed prefix (e.g. ^/webhooks/.*) be
-    # escaped via path traversal or control-character smuggling before the
-    # local server normalizes it. Decodes twice to catch %2e%2e / %252e style
-    # double-encoding.
-    def suspicious_path?(path)
-      decoded = path.to_s
-      2.times { decoded = CGI.unescape(decoded) }
-      return true if decoded.match?(/[\x00-\x1f\x7f]/) # control chars incl. CR/LF/NUL
-      return true if decoded.include?("\\")
-
-      segments = decoded.split(%r{[?#]}, 2).first.to_s.split("/")
-      segments.include?("..")
-    end
-
-    def validate_path(path, id)
-      return deny_path(path, id) if suspicious_path?(path)
-      return true if @allowed_paths.allow?(path)
-
-      deny_path(path, id)
-    end
-
-    def deny_path(path, id)
-      puts "Path not allowed: ".red.bold + path.red
-      @connection.write(
-        JSON.dump(
-          type: "response",
-          id: id,
-          status: 403,
-          headers: {"Content-Type"=>"application/json"},
-          body_b64: Base64.strict_encode64(JSON.dump(error: "path not allowed"))
-        )
-      )
-      @connection.flush
-      false
+    def print_exchange(label, headers, body)
+      rule = ("=" * 60).green
+      puts "", rule, "#{label} Headers".green, rule
+      pp headers
+      puts rule, "#{label} Body".green, rule
+      pp body
+      puts "\n"
     end
   end
 end
 
-if $PROGRAM_NAME == __FILE__
-  Socket2Me::Client.new.run
-end
+Socket2Me::Client.new.run if $PROGRAM_NAME == __FILE__

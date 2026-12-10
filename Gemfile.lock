@@ -23,20 +23,12 @@ GEM
       protocol-rack (~> 0.7)
       protocol-websocket (~> 0.17)
     base64 (0.3.0)
-    bigdecimal (3.3.1)
     colorize (1.1.0)
     console (1.37.0)
       fiber-annotation
       fiber-local (~> 1.1)
       json
-    faraday (2.14.0)
-      faraday-net_http (>= 2.0, < 3.5)
-      json
-      logger
-    faraday-multipart (1.2.0)
-      multipart-post (~> 2.0)
-    faraday-net_http (3.4.1)
-      net-http (>= 0.5.0)
+    drb (2.3.0)
     fiber-annotation (0.2.0)
     fiber-local (1.1.0)
       fiber-storage
@@ -49,16 +41,11 @@ GEM
     json (2.21.2)
     language_server-protocol (3.17.0.5)
     lint_roller (1.1.0)
-    logger (1.7.0)
-    multipart-post (2.4.1)
-    net-http (0.7.0)
-      uri
-    oj (3.16.12)
-      bigdecimal (>= 3.0)
-      ostruct (>= 0.2)
+    minitest (6.1.0)
+      drb (~> 2.0)
+      prism (>= 1.5, < 3)
     openssl (4.0.2)
     optparse (0.8.0)
-    ostruct (0.6.3)
     parallel (1.27.0)
     parser (3.3.10.0)
       ast (~> 2.4.1)
@@ -82,6 +69,7 @@ GEM
     racc (1.8.1)
     rack (3.2.7)
     rainbow (3.1.1)
+    rake (13.4.2)
     regexp_parser (2.11.3)
     rubocop (1.81.7)
       json (~> 2.3)
@@ -101,7 +89,6 @@ GEM
     unicode-display_width (3.2.0)
       unicode-emoji (~> 4.1)
     unicode-emoji (4.2.0)
-    uri (1.1.0)
 
 PLATFORMS
   arm64-darwin-24
@@ -112,10 +99,9 @@ DEPENDENCIES
   async-websocket
   base64
   colorize
-  faraday
-  faraday-multipart
-  oj
+  minitest
   optparse
+  rake
   rubocop
 
 BUNDLED WITH
