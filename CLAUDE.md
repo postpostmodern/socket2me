@@ -24,6 +24,11 @@ cp config/client.example.yml config/client.yml
 ./socket2me --help       # Show usage
 ```
 
+### Tests
+```bash
+bundle exec rake test
+```
+
 ### Linting
 ```bash
 bundle exec rubocop
@@ -50,10 +55,13 @@ bundle exec rubocop
 - **Request Handling**: 
   - Receives requests as JSON with Base64-encoded bodies
   - Validates paths against allowed patterns
-  - Forwards to local server via Faraday HTTP client
+  - Forwards to local server via `Net::HTTP` (`lib/local_app.rb`), sending the path and query byte for byte to the configured host only
+  - Handles requests concurrently, one fiber each, capped by `max_concurrent_requests`
+  - A single writer fiber owns all writes to the WebSocket; everything else enqueues
   - Returns responses as JSON with Base64-encoded bodies
 
-**Path Validation** (`lib/allowed_paths.rb`):
+**Path Validation** (`lib/request_target.rb`, `lib/allowed_paths.rb`):
+- `RequestTarget.problem` runs first and refuses any target that is not a plain path: `//host`, `..` segments (raw or percent-encoded), control characters, backslashes
 - `AllowedPaths` class validates incoming request paths against regex patterns
 - Configured via `allowed_paths` array in config (e.g., `^/webhooks/.*`)
 - Returns 403 for disallowed paths as a security measure
@@ -80,7 +88,7 @@ local:
   port: <integer>        # Local server port
   allowed_paths:         # Array of regex patterns
     - <regex_string>
-  ssl:                   # Faraday SSL options (optional)
+  ssl:                   # optional: `verify` and `ca_file` only
     verify: true|false   # Set false for self-signed certs
 ```
 
@@ -96,6 +104,5 @@ RuboCop configuration (`.rubocop.yml`):
 
 Key gems:
 - `async` / `async-websocket`: Asynchronous WebSocket client
-- `faraday` / `faraday-multipart`: HTTP client for local forwarding
-- `oj`: Fast JSON parsing
+- `net/http` (stdlib): local forwarding. Deliberately not an HTTP client library: those resolve `..` and `//host` in the path and rewrite the query string
 - `colorize`: Terminal output formatting

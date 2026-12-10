@@ -1,6 +1,9 @@
-# A user account (username and key) needs to be configured on the socket2me server.
-# See https://github.com/postpostmodern/socket2me-server/blob/main/config/server.example.yml
-username: jason
+# Your username and key are issued by the socket2me server admin (bin/new-user in
+# https://github.com/postpostmodern/socket2me-server). Usernames are opaque
+# handles, not names: each one becomes a public https://<username>.socket2me.dev
+# hostname with its own certificate, so you cannot pick your own. The values
+# below are placeholders.
+username: k7x2pq9wz3ma
 key: supersecretkey
 server: socket2me.dev
 
@@ -12,13 +15,25 @@ local:
   port: 3000
   # As a security measure, it's a good idea to restrict the paths that are accessible.
   # Add as many regex patterns to this array as you like.
-  # Reserved: /up is the server's own health check and is never forwarded — a
-  # pattern that matches it will not reach your local app.
+  # A broad pattern such as ^/.* exposes every path on your local app to anyone
+  # on the internet, so list only what you need.
+  # Reserved: /up (the server's own health check) and /ws (where this client
+  # connects) are answered by the server and never forwarded — a pattern that
+  # matches them will not reach your local app.
   allowed_paths:
     - ^/webhooks/.*
   # If your local app is accessible via https using a self-signed certificate, you
-  #   might need to set ssl verification to false.
-  # You can also pass any other options that Faraday's ssl option accepts
-  # See: https://lostisland.github.io/faraday/#/customization/ssl-options
+  #   might need to set ssl verification to false. The only other option is
+  #   ca_file, the path to a CA certificate to trust instead.
   ssl:
     verify: false
+  # Optional limits, shown with their defaults:
+  # timeout: 30                  # seconds to wait for the local app to respond
+  # open_timeout: 5              # seconds to wait for it to accept the connection
+  # max_concurrent_requests: 10  # requests sent to the local app at once
+  # max_response_bytes: 20971520 # largest response relayed (20MB)
+  # When true, send X-Forwarded-Host (your public <username>.<server> host) and
+  # X-Forwarded-Proto: https to the local app. Leave false for plain webhook
+  # forwarding; set true when the local app builds absolute URLs that must point
+  # back at the tunnel (e.g. OAuth discovery/redirects) rather than the local host.
+  forward_host: false

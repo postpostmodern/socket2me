@@ -3,17 +3,16 @@
 
 require_relative "lib/main"
 require "optparse"
-require "ostruct"
 
-options = OpenStruct.new(verbose: false)
+verbose = false
 OptionParser.new do |opts|
   opts.banner = "Usage: socket2me [options]"
   opts.on("-h", "--help", "Show this help message") do
     puts opts
     exit
   end
-  opts.on("-v", "--verbose", "Print out local response bodies") do
-    options.verbose = true
+  opts.on("-v", "--verbose", "Print out local request and response bodies") do
+    verbose = true
   end
 end.parse!
-Socket2Me::Client.new(verbose: options.verbose).run
+Socket2Me::Client.new(verbose: verbose).run
