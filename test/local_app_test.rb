@@ -1,6 +1,7 @@
 # frozen_string_literal: true
 
 require "test_helper"
+require "zlib"
 require "local_app"
 
 # LocalApp against real sockets: one FakeApp is the configured local app, and a
@@ -51,6 +52,38 @@ class LocalAppTest < Minitest::Test
   def test_host_header_names_the_local_app
     get("/x")
     assert_equal "127.0.0.1:#{@app.port}", @app.requests.first[:headers]["host"]
+  end
+
+  # Net::HTTP would add Accept, User-Agent and Accept-Encoding of its own.
+  def test_the_app_is_sent_only_the_headers_it_was_given
+    get("/x")
+    assert_equal %w[host], @app.requests.first[:headers].keys
+
+    local.call(method: "POST", target: "/x", headers: {}, body: "abc")
+    assert_equal %w[content-length host], @app.requests.last[:headers].keys.sort
+  end
+
+  def test_the_callers_own_accept_headers_are_passed_on
+    sent = { "Accept" => "text/html", "User-Agent" => "curl/8", "Accept-Encoding" => "br" }
+    local.call(method: "GET", target: "/x", headers: sent, body: "")
+    headers = @app.requests.first[:headers]
+    assert_equal %w[text/html curl/8 br], headers.values_at("accept", "user-agent", "accept-encoding")
+  end
+
+  # Whether or not the caller asked for compression, a compressed response goes
+  # back exactly as the app sent it: same bytes, same headers.
+  def test_a_compressed_response_is_not_decoded
+    zipped = Zlib.gzip("hello " * 50)
+    head = "HTTP/1.1 200 OK\r\nContent-Encoding: gzip\r\nContent-Length: #{zipped.bytesize}\r\nConnection: close\r\n\r\n"
+    app = FakeApp.new(response: head.b + zipped.b)
+    [{}, { "Accept-Encoding" => "gzip" }].each do |headers|
+      response = local(app).call(method: "GET", target: "/x", headers: headers, body: "")
+      assert_equal zipped.b, response.body, headers.inspect
+      assert_equal ["gzip"], response.headers["content-encoding"]
+      assert_equal [zipped.bytesize.to_s], response.headers["content-length"]
+    end
+  ensure
+    app.stop
   end
 
   def test_forwards_method_headers_and_body

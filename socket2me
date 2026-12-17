@@ -4,9 +4,17 @@
 require_relative "lib/main"
 require "optparse"
 
+# Show each line as it is printed, also when the output goes to a file or a pipe
+# (a process manager, `tee`) and Ruby would otherwise hold it back in a buffer.
+$stdout.sync = true
+
 verbose = false
+config_path = File.expand_path("config/client.yml", __dir__)
 OptionParser.new do |opts|
   opts.banner = "Usage: socket2me [options]"
+  opts.on("-c", "--config PATH", "Read this file instead of config/client.yml") do |path|
+    config_path = path
+  end
   opts.on("-h", "--help", "Show this help message") do
     puts opts
     exit
@@ -15,4 +23,4 @@ OptionParser.new do |opts|
     verbose = true
   end
 end.parse!
-Socket2Me::Client.new(verbose: verbose).run
+Socket2Me::Client.new(verbose: verbose, config_path: config_path).run

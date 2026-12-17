@@ -31,8 +31,8 @@ module Socket2Me
       @open_timeout = Integer(config.fetch("open_timeout", 5))
       # The server gives up on a request after 30s; there is no point waiting longer.
       @read_timeout = Integer(config.fetch("timeout", 30))
-      # A response travels to the server as base64 inside JSON, and the server
-      # caps one message at 32MB by default. Stay under that.
+      # The server refuses a response body over 25MB by default (and drops the
+      # connection that sent it). Stay under that.
       @max_response_bytes = Integer(config.fetch("max_response_bytes", 20 * 1024 * 1024))
 
       unless %w[http https].include?(@protocol)
@@ -58,6 +58,7 @@ module Socket2Me
     def call(method:, target:, headers:, body:)
       request = Net::HTTPGenericRequest.new(method, !body.empty?, method != "HEAD", target, headers)
       request.body = body unless body.empty?
+      send_only_what_was_sent(request, headers)
 
       connection.start do |http|
         http.request(request) do |response|
@@ -67,6 +68,21 @@ module Socket2Me
     end
 
     private
+
+    # Net::HTTP adds Accept, User-Agent and Accept-Encoding to a request that
+    # has none, which would tell the local app things the caller never said.
+    # When it adds Accept-Encoding it also decompresses the response itself and
+    # rewrites the response headers to match. Taking the three back out leaves
+    # the request as the caller sent it and the response as the app sent it.
+    #
+    # Assigning nil (rather than calling delete) is what turns the decompression
+    # off: Net::HTTP resets it whenever Accept-Encoding is assigned.
+    def send_only_what_was_sent(request, headers)
+      sent = headers.keys.map(&:downcase)
+      request["accept"] = nil unless sent.include?("accept")
+      request["user-agent"] = nil unless sent.include?("user-agent")
+      request["accept-encoding"] = nil unless sent.include?("accept-encoding")
+    end
 
     def connection
       # The explicit nil turns off proxy lookup from the environment: this

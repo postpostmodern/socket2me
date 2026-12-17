@@ -11,6 +11,9 @@ module Socket2Me
   module RequestTarget
     CONTROL_CHARACTER = /[\x00-\x1f\x7f]/n
     WHITESPACE_OR_CONTROL = /[\x00-\x20\x7f]/n
+    # Percent-encoding can be nested. Each layer is peeled off and checked; a
+    # target nested deeper than this is refused rather than trusted.
+    MAX_DECODES = 5
 
     module_function
 
@@ -29,26 +32,33 @@ module Socket2Me
       path_problem(raw.split("?", 2).first)
     end
 
-    # Looks at the path as sent and as it reads after one and two rounds of
-    # percent-decoding, because the local app (or something in front of it) may
-    # decode before it resolves ".." segments.
+    # Looks at the path as sent and after each round of percent-decoding,
+    # because the local app (or something in front of it) may decode before it
+    # resolves ".." segments.
     #
     # The query string is split off first and deliberately not examined: an
     # encoded "?" in the path must not be able to hide what follows it, and
     # ".." or an encoded newline inside a query value is ordinary data.
     def path_problem(path)
-      [path, decode(path), decode(decode(path))].each do |form|
+      form = path
+      (MAX_DECODES + 1).times do
         return "contains an encoded control character" if form.match?(CONTROL_CHARACTER)
         return "contains a backslash" if form.include?("\\")
         return "contains a .. segment" if form.split("/").any? { |segment| parent?(segment) }
+
+        decoded = decode(form)
+        return nil if decoded == form
+
+        form = decoded
       end
-      nil
+      "is percent-encoded too many times over"
     end
 
-    # ".." on its own, or followed by path parameters ("..;x"), which some
-    # servers strip before resolving.
+    # ".." on its own, or followed by something a server might cut off before
+    # resolving it: path parameters ("..;x"), or a "?" or "#" that only appeared
+    # after decoding.
     def parent?(segment)
-      segment.split(";", 2).first == ".."
+      segment[/\A[^;?#]*/] == ".."
     end
 
     # Lenient percent-decoding: a malformed escape is left as it is.

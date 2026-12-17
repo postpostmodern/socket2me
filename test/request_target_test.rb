@@ -47,6 +47,30 @@ class RequestTargetTest < Minitest::Test
     ].each { |target| assert_equal "contains a .. segment", problem(target), target }
   end
 
+  # Each layer of encoding is peeled off and checked. A target wrapped more
+  # times than the check will follow is refused, not waved through.
+  def test_encoding_is_followed_down_and_refused_when_too_deep
+    wrap = ->(text, times) { times.times.reduce(text) { |t, _| t.gsub("%", "%25") } }
+    (0..4).each do |depth|
+      assert_equal "contains a .. segment", problem("/assets/#{wrap.call("%2e%2e", depth)}/admin"), "depth #{depth}"
+    end
+    assert_equal "is percent-encoded too many times over", problem("/assets/#{wrap.call("%2e%2e", 6)}/admin")
+    assert_equal "is percent-encoded too many times over", problem("/assets/#{wrap.call("%41", 6)}")
+  end
+
+  # What a server might cut off before resolving the segment: path parameters,
+  # or a "?" or "#" that only appears once the path has been decoded.
+  def test_dot_dot_followed_by_something_a_server_may_drop_is_refused
+    ["/assets/..;/admin", "/assets/..;a=b;c/admin", "/assets/..%3bx/admin", "/assets/..%3fx/admin",
+     "/assets/..%23/admin", "/assets/%2e%2e%3b/admin"].each do |target|
+      assert_equal "contains a .. segment", problem(target), target
+    end
+    # Dots that are part of a longer name are not a parent segment.
+    ["/assets/..x/a", "/assets/...;x/a", "/assets/a..;x/a", "/assets/.;x/a"].each do |target|
+      assert_nil problem(target), target
+    end
+  end
+
   def test_targets_that_name_another_host_are_refused
     ["//127.0.0.1:5082/echo", "//169.254.169.254/latest/meta-data", "//example.com"].each do |target|
       assert_equal "must start with a single /", problem(target), target
