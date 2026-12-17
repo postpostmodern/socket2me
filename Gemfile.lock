@@ -23,7 +23,7 @@ GEM
       protocol-rack (~> 0.7)
       protocol-websocket (~> 0.17)
     base64 (0.3.0)
-    bigdecimal (3.3.1)
+    bigdecimal (4.1.4)
     colorize (1.1.0)
     console (1.37.0)
       fiber-annotation
@@ -53,7 +53,7 @@ GEM
     multipart-post (2.4.1)
     net-http (0.7.0)
       uri
-    oj (3.16.12)
+    oj (3.17.3)
       bigdecimal (>= 3.0)
       ostruct (>= 0.2)
     openssl (4.0.2)
