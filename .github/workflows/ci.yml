@@ -1,0 +1,59 @@
+# Runs on every pull request, Dependabot's included, so that a gem update is
+# tested before anyone is asked to merge it.
+name: CI
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+  # Once a week even when nothing has changed: advisories are published against
+  # versions already in use.
+  schedule:
+    - cron: "43 9 * * 1"
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    name: Tests
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: ruby/setup-ruby@d04e0ade5751d863a3a446549819cebffb0a6973 # v1.349.0
+        with:
+          ruby-version: "4.0"
+          bundler-cache: true
+      - name: Unit tests
+        run: bundle exec rake test
+      - name: Known vulnerabilities in the gems
+        run: bundle exec bundler-audit check --update
+
+  end-to-end:
+    name: Client against the real server
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: ruby/setup-ruby@d04e0ade5751d863a3a446549819cebffb0a6973 # v1.349.0
+        with:
+          ruby-version: "4.0"
+          bundler-cache: true
+      # A change to the protocol is made in both repositories on branches with
+      # the same name, so use the server's branch of that name when there is
+      # one, and its main branch otherwise.
+      - name: Fetch the server
+        env:
+          BRANCH: ${{ github.head_ref || github.ref_name }}
+        run: |
+          server=https://github.com/postpostmodern/socket2me-server
+          git clone --depth 1 --branch "$BRANCH" "$server" ../socket2me-server ||
+            git clone --depth 1 "$server" ../socket2me-server
+          cd ../socket2me-server
+          bundle config set --local without development
+          bundle install --jobs 4
+      - name: The real client and the real server over real sockets
+        run: bin/e2e ../socket2me-server

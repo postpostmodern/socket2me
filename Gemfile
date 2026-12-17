@@ -4,11 +4,13 @@ source "https://rubygems.org"
 
 gem "async", "~> 2.34"
 gem "async-websocket"
-gem "base64"
 gem "colorize"
 gem "optparse"
 
 group :development do
+  # Checks Gemfile.lock against published security advisories:
+  #   bundle exec bundler-audit check --update
+  gem "bundler-audit", require: false
   gem "rubocop"
 end
 
