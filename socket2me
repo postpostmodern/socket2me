@@ -1,7 +1,7 @@
 #!/usr/bin/env ruby
 # frozen_string_literal: true
 
-require_relative "lib/main"
+require_relative "lib/client"
 require "optparse"
 
 # Show each line as it is printed, also when the output goes to a file or a pipe
@@ -19,8 +19,13 @@ OptionParser.new do |opts|
     puts opts
     exit
   end
-  opts.on("-v", "--verbose", "Print out local request and response bodies") do
+  opts.on("-v", "--verbose", "Print each request and response sent to the local app") do
     verbose = true
   end
 end.parse!
-Socket2Me::Client.new(verbose: verbose, config_path: config_path).run
+begin
+  client = Socket2Me::Client.new(verbose: verbose, config_path: config_path)
+rescue ArgumentError, KeyError => e
+  abort "#{config_path}: #{e.message}"
+end
+client.run

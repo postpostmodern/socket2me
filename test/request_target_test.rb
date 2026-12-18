@@ -14,7 +14,7 @@ class RequestTargetTest < Minitest::Test
       "/files/a..b/report.v2.pdf",
       "/.well-known/oauth-authorization-server",
       "/50%25off",
-      "/search/100%",
+      "/search/100%"
     ].each { |target| assert_nil problem(target), target }
   end
 
@@ -32,18 +32,18 @@ class RequestTargetTest < Minitest::Test
       "/assets/%252e%252e/admin",
       "/assets/..%2fadmin",
       "/assets/..%252fadmin",
-      "/assets/..;x=1/admin",
+      "/assets/..;x=1/admin"
     ].each { |target| assert_equal "contains a .. segment", problem(target), target }
   end
 
-  # The bypass this replaced: the old check decoded first and then cut the path
-  # at "?" or "#", so an encoded one hid everything after it.
+  # An encoded "?" or "#" is part of the path: it cannot cut the path short and
+  # hide a traversal after it.
   def test_encoded_question_mark_or_hash_cannot_hide_a_traversal
     [
       "/assets/%3f/../../admin",
       "/assets/%3F/../../admin",
       "/assets/%23/../../admin",
-      "/assets/%253f/../../admin",
+      "/assets/%253f/../../admin"
     ].each { |target| assert_equal "contains a .. segment", problem(target), target }
   end
 

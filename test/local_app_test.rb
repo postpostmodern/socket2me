@@ -4,6 +4,18 @@ require "test_helper"
 require "zlib"
 require "local_app"
 
+# Stands in for the system’s name lookup while a test sets `lookup`.
+module FakeLookup
+  class << self
+    attr_accessor :lookup
+  end
+
+  def getaddrinfo(...)
+    FakeLookup.lookup ? FakeLookup.lookup.call(...) : super
+  end
+end
+Addrinfo.singleton_class.prepend(FakeLookup)
+
 # LocalApp against real sockets: one FakeApp is the configured local app, and a
 # second is a decoy on another port that must never receive a request.
 class LocalAppTest < Minitest::Test
@@ -26,7 +38,7 @@ class LocalAppTest < Minitest::Test
       "/oauth/callback?state=x%2By&code=a%2Fb",
       "/list?ids[]=1&ids[]=2",
       "/p%2Fq/r%20s",
-      "/a/../../admin",
+      "/a/../../admin"
     ]
     targets.each { |target| get(target) }
     assert_equal(targets.map { |target| "GET #{target} HTTP/1.1" }, @app.requests.map { |request| request[:line] })
@@ -74,7 +86,8 @@ class LocalAppTest < Minitest::Test
   # back exactly as the app sent it: same bytes, same headers.
   def test_a_compressed_response_is_not_decoded
     zipped = Zlib.gzip("hello " * 50)
-    head = "HTTP/1.1 200 OK\r\nContent-Encoding: gzip\r\nContent-Length: #{zipped.bytesize}\r\nConnection: close\r\n\r\n"
+    head = "HTTP/1.1 200 OK\r\nContent-Encoding: gzip\r\nContent-Length: #{zipped.bytesize}\r\n" \
+           "Connection: close\r\n\r\n"
     app = FakeApp.new(response: head.b + zipped.b)
     [{}, { "Accept-Encoding" => "gzip" }].each do |headers|
       response = local(app).call(method: "GET", target: "/x", headers: headers, body: "")
@@ -88,7 +101,7 @@ class LocalAppTest < Minitest::Test
 
   def test_forwards_method_headers_and_body
     local.call(method: "POST", target: "/hook", headers: { "Content-Type" => "application/json", "X-Sig" => "abc" },
-      body: '{"a":1}')
+               body: '{"a":1}')
     request = @app.requests.first
     assert_equal "POST /hook HTTP/1.1", request[:line]
     assert_equal "application/json", request[:headers]["content-type"]
@@ -136,11 +149,63 @@ class LocalAppTest < Minitest::Test
     assert_match(/unsupported local.ssl option\(s\): min_version/, err.message)
   end
 
+  # The system resolver can take seconds to give up on a name, and while
+  # TCPSocket waits for it inside the reactor nothing else runs. The lookup
+  # here stands in for that: it blocks its thread for 0.5s. Another fiber must
+  # keep running meanwhile.
+  def test_a_slow_name_lookup_does_not_hold_up_other_fibers
+    slow = lambda do |*|
+      Fiber.blocking { sleep 0.5 }
+      [Addrinfo.tcp("127.0.0.1", @app.port)]
+    end
+    gaps = []
+    resolving_with(slow) do
+      bounded do |task|
+        last = Process.clock_gettime(Process::CLOCK_MONOTONIC)
+        ticker = task.async do
+          loop do
+            sleep 0.02
+            now = Process.clock_gettime(Process::CLOCK_MONOTONIC)
+            gaps << (now - last)
+            last = now
+          end
+        end
+        local.call(method: "GET", target: "/", headers: {}, body: "")
+        ticker.cancel
+      end
+    end
+    assert_equal 1, @app.requests.length
+    assert_operator gaps.max, :<, 0.25
+  end
+
+  # A name can have several addresses, and the app may listen on only one of
+  # them. Each is tried in turn, and the request still names the configured
+  # host, not the address.
+  def test_each_address_is_tried_until_one_accepts
+    addresses = [Addrinfo.tcp("::1", @app.port), Addrinfo.tcp("127.0.0.1", @app.port)]
+    resolving_with(->(*) { addresses }) do
+      local(@app, "host" => "app.test").call(method: "GET", target: "/", headers: {}, body: "")
+    end
+    assert_equal "app.test:#{@app.port}", @app.requests.first[:headers]["host"]
+  end
+
+  def test_ssl_must_be_a_mapping
+    assert_raises(ArgumentError) { local(@app, "ssl" => true) }
+  end
+
   def test_protocol_must_be_http_or_https
     assert_raises(ArgumentError) { local(@app, "protocol" => "ftp") }
   end
 
   private
+
+  # Answers Addrinfo.getaddrinfo with `lookup` for the duration of the block.
+  def resolving_with(lookup)
+    FakeLookup.lookup = lookup
+    yield
+  ensure
+    FakeLookup.lookup = nil
+  end
 
   def local(app = @app, overrides = {})
     Socket2Me::LocalApp.new({ "protocol" => "http", "host" => "127.0.0.1", "port" => app.port }.merge(overrides))
