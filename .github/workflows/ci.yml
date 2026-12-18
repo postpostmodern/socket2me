@@ -18,6 +18,7 @@ jobs:
   test:
     name: Tests
     runs-on: ubuntu-24.04
+    timeout-minutes: 10
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -28,12 +29,15 @@ jobs:
           bundler-cache: true
       - name: Unit tests
         run: bundle exec rake test
+      - name: Lint
+        run: bundle exec rubocop
       - name: Known vulnerabilities in the gems
         run: bundle exec bundler-audit check --update
 
   end-to-end:
     name: Client against the real server
     runs-on: ubuntu-24.04
+    timeout-minutes: 10
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -43,7 +47,7 @@ jobs:
           ruby-version: "4.0"
           bundler-cache: true
       # A change to the protocol is made in both repositories on branches with
-      # the same name, so use the server's branch of that name when there is
+      # the same name, so use the server’s branch of that name when there is
       # one, and its main branch otherwise.
       - name: Fetch the server
         env:

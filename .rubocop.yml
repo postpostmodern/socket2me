@@ -1,21 +1,51 @@
-Layout/ArgumentAlignment:
-  EnforcedStyle: with_fixed_indentation
+# The same file in socket2me and socket2me-server. RuboCop’s defaults, except below.
 
-Layout/MultilineMethodCallIndentation:
-  EnforcedStyle: indented
+AllCops:
+  # Production runs Ruby 4.0.
+  TargetRubyVersion: 4.0
+  # Cops still marked pending are on too, rather than listed one by one.
+  NewCops: enable
+  # Stock RuboCop only: no tips about extension gems.
+  SuggestExtensions: false
 
+# Both codebases are written with double quotes.
 Style/StringLiterals:
   EnforcedStyle: double_quotes
 
 Style/StringLiteralsInInterpolation:
-  Enabled: true
   EnforcedStyle: double_quotes
 
-Style/TrailingCommaInArguments:
-  EnforcedStyleForMultiline: comma
+# Test names end in HTTP status codes: test_invalid_status_is_502.
+Naming/VariableNumber:
+  CheckMethodNames: false
 
-Style/TrailingCommaInArrayLiteral:
-  EnforcedStyleForMultiline: comma
+# Commands that report whether they succeeded (authenticate, offer,
+# deliver_response) are not predicates and take no question mark.
+Naming/PredicateMethod:
+  Enabled: false
 
-Style/TrailingCommaInHashLiteral:
-  EnforcedStyleForMultiline: comma
+# A script in bin/ keeps its helper classes in the one file. The tests are
+# excluded by default; listing Exclude here replaces that list.
+Style/OneClassPerFile:
+  Exclude:
+    - "bin/*"
+    - "test/**/*"
+
+# Size and complexity limits stay off until the two large classes,
+# Socket2Me::App and Socket2Me::Client, are split.
+Metrics/AbcSize:
+  Enabled: false
+Metrics/BlockLength:
+  Enabled: false
+Metrics/ClassLength:
+  Enabled: false
+Metrics/CyclomaticComplexity:
+  Enabled: false
+Metrics/MethodLength:
+  Enabled: false
+Metrics/ModuleLength:
+  Enabled: false
+Metrics/ParameterLists:
+  Enabled: false
+Metrics/PerceivedComplexity:
+  Enabled: false
