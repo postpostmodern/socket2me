@@ -407,6 +407,23 @@ class ClientTest < Minitest::Test
 
   # The WebSocket library hands its options to whoever builds the connection.
   # One of them turns on masking, which a client’s frames must have.
+  # Left alone, the kernel lets megabytes queue up for the server, and a pong
+  # written between two chunks of a body waits behind all of them.
+  def test_the_socket_to_the_server_has_a_small_send_buffer
+    listener = TCPServer.new("127.0.0.1", 0)
+    endpoint = Object.new
+    endpoint.define_singleton_method(:connect) { TCPSocket.new("127.0.0.1", listener.addr[1]) }
+    dialer = Socket2Me::Client::Dialer.new(endpoint)
+    socket = dialer.connect
+    wanted = Socket2Me::Client::Dialer::SEND_BUFFER_BYTES
+    # Linux doubles the value it is given.
+    assert_includes [wanted, 2 * wanted], socket.getsockopt(Socket::SOL_SOCKET, Socket::SO_SNDBUF).int
+    assert_same socket, dialer.socket
+  ensure
+    socket&.close
+    listener&.close
+  end
+
   def test_the_connection_keeps_the_options_the_library_gives_it
     io = StringIO.new("".b)
     connection = client.send(:limited_connection, Protocol::WebSocket::Framer.new(io), nil, nil, mask: true)

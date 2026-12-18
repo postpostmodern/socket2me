@@ -4,6 +4,7 @@ require "yaml"
 require "json"
 require "ipaddr"
 require "securerandom"
+require "socket"
 require "delegate"
 require "colorize"
 require "async"
@@ -78,10 +79,23 @@ module Socket2Me
     # Opens connections as the endpoint it wraps does, and keeps the last
     # socket it opened so that the watchdog can close it outright.
     class Dialer < SimpleDelegator
+      # The most the kernel may hold for the server, sent or not yet sent.
+      # A pong or an ack written between two chunks of a body waits behind all
+      # of it, and the server drops a client whose pong is late. Left to
+      # itself the kernel let this grow past two megabytes on Linux (measured),
+      # which a slow uplink takes longer to empty than the server waits.
+      # Bounded here, a pong is never more than this behind. TCP cannot have
+      # more than this in flight either, so it also caps the upload rate at
+      # about this much per round trip: 2MB/s at 125ms. Linux doubles the
+      # value it is given; macOS uses it as it is.
+      SEND_BUFFER_BYTES = 256 * 1024
+
       attr_reader :socket
 
       def connect
         @socket = __getobj__.connect
+        @socket.to_io.setsockopt(Socket::SOL_SOCKET, Socket::SO_SNDBUF, SEND_BUFFER_BYTES)
+        @socket
       end
     end
 

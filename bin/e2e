@@ -51,10 +51,11 @@ TOKEN = "e2e-#{rand(36**12).to_s(36)}".freeze
 EVERY_BYTE = (0..255).map(&:chr).join.b
 BIG = Random.new(1).bytes(5 * 1024 * 1024)
 # A body that takes about six seconds to cross the slow link, more than the
-# server's silence limit of four. The link cannot be much slower: a pong
-# written between two chunks still waits behind whatever the kernel has
-# buffered on the way (about a megabyte and a half on loopback here), and has
-# to reach the server inside those four seconds.
+# server's silence limit of four. A pong written between two chunks still
+# waits behind what the kernel holds on the way: the client's send buffer
+# (bounded, see Client::Dialer) and the relay's receive buffer, together
+# about a megabyte when measured on Linux. At this rate that makes it about a
+# second late, well inside the four.
 SLOW_RATE = 1024 * 1024
 SLOW_BODY = Random.new(2).bytes(6 * 1024 * 1024)
 
