@@ -162,6 +162,12 @@ class FakeConnection
     @inbound.enqueue(nil)
   end
 
+  # The connection ends without a close, here in the middle of a frame: the
+  # WebSocket library raises EOFError.
+  def break_off
+    @inbound.enqueue(EOFError.new("Incorrect payload length: 65536 != 1200!"))
+  end
+
   # Everything the client sent, as [envelope, body] pairs in the order the
   # envelopes were written. A control message written between the chunks of a
   # body comes after that body’s envelope.
@@ -201,6 +207,7 @@ class FakeConnection
     @limits_at_read << @framer.limit
     message = @socket.closed? ? CLOSED : @inbound.dequeue
     raise IOError, "closed stream" if message.equal?(CLOSED)
+    raise message if message.is_a?(Exception)
 
     message
   end

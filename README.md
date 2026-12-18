@@ -49,7 +49,8 @@ cp config/client.example.yml config/client.yml
     more wait their turn; beyond that the client answers 503.
   - `max_response_bytes`: the largest response body relayed (default 16MB, the server’s
     default limit).
-  - `max_request_bytes`: the largest request body accepted from the server (default 16MB).
+  - `max_request_bytes`: the largest request body accepted from the server (default 16MB). A
+    larger one is answered with a 413 and never reaches the local app.
 
 ### `allowed_paths`
 
@@ -58,6 +59,9 @@ and query string, exactly as sent.
 
 - Each pattern is matched from the start of the path, whether or not it begins with `^`, so it
   cannot be satisfied by the query string alone.
+- A pattern is a prefix: it allows every path that begins with a match. `/` or `.` alone allows
+  everything, and `^/hooks` also allows `/hooksmith`. End a pattern with `$` to match the whole
+  path and query string: `^/health$` allows `/health` and nothing else.
 - A broad pattern such as `^/.*` exposes every path on your local app to anyone on the
   internet. If this is for webhooks, list only the webhook paths.
 - The client refuses to start on an entry that is empty (a dangling `-`, or `- # pattern`) or

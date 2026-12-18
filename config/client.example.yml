@@ -13,6 +13,8 @@ local:
   port: 3000
   # Regular expressions, each matched from the start of the path. List only
   # what must be reachable: ^/.* would expose every path to the internet.
+  # Each is a prefix, so / alone allows everything; end one with $ to match a
+  # whole path.
   # /up and /ws never reach the local app.
   allowed_paths:
     - ^/webhooks/.*

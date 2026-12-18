@@ -343,7 +343,6 @@ class ClientTest < Minitest::Test
       ->(c) { c.deliver_binary("{}") },
       ->(c) { c.deliver_text("[1,2]") },
       ->(c) { c.deliver_text("not json") },
-      ->(c) { c.deliver(request("body_bytes" => 10**9)) },
       ->(c) { c.deliver(request("body_bytes" => -1)) },
       ->(c) { c.deliver(request("body_bytes" => "5")) },
       ->(c) { c.deliver(request("body_bytes" => 3), "four") },
@@ -360,13 +359,21 @@ class ClientTest < Minitest::Test
   end
 
   # Refused on the envelope alone: nothing after it is read.
-  def test_a_request_body_over_the_clients_own_limit_is_never_read
+  # Any caller can send a body over the client’s own limit, to any path. It is
+  # answered with a 413 and thrown away as it arrives, and the connection and
+  # the other requests on it carry on.
+  def test_a_request_body_over_the_clients_own_limit_is_refused_and_the_connection_kept
     connection = FakeConnection.new
-    connection.deliver(request("body_bytes" => 101), "x" * 101)
-    assert_raises(Wire::Violation) do
-      capture_io { bounded { serve_once(client("max_request_bytes" => 100), connection) } }
-    end
-    assert_equal [Wire::REQUEST_ENVELOPE_BYTES], connection.limits_at_read
+    connection.deliver(request("id" => "large", "method" => "POST", "body_bytes" => 101), "x" * 101)
+    connection.deliver(request("id" => "small", "method" => "POST", "body_bytes" => 5), "hello")
+    serve(client("max_request_bytes" => 100), connection) { connection.responses.length == 2 }
+    replies = connection.messages.select { |envelope, _| envelope["type"] == "response" }
+    assert_equal([["large", 413], ["small", 200]], replies.map { |envelope, _| envelope.values_at("id", "status") })
+    assert_equal({ "error" => "request body too large" }, JSON.parse(replies.first.last))
+    assert_equal(["hello"], @app.requests.map { |seen| seen[:body] })
+    # The thrown-away bytes are acknowledged too, or the server would stop sending.
+    acks = connection.envelopes.select { |envelope| envelope["type"] == "ack" }.map { |envelope| envelope["bytes"] }
+    assert_equal 106, acks.last
   end
 
   # --- logging in -------------------------------------------------------------
@@ -680,8 +687,19 @@ class ClientTest < Minitest::Test
     connection = FakeConnection.new do |kind, _|
       raise IOError, "broken pipe" if kind == :text
     end
-    assert_raises(IOError) { capture_io { bounded { serve_once(client, connection) } } }
+    assert_raises(Socket2Me::Client::ConnectionLost) { capture_io { bounded { serve_once(client, connection) } } }
     assert connection.socket.closed?
+  end
+
+  # Said as what it is, not as the WebSocket library’s complaint about a
+  # frame cut short.
+  def test_a_connection_that_breaks_off_is_reported_as_lost
+    connection = FakeConnection.new
+    connection.break_off
+    error = assert_raises(Socket2Me::Client::ConnectionLost) do
+      capture_io { bounded { serve_once(client, connection) } }
+    end
+    assert_equal "the connection to the server was lost", error.message
   end
 
   private

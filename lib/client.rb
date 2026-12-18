@@ -76,6 +76,10 @@ module Socket2Me
     # SILENCE_SECONDS. The client reconnects.
     class NoAnswer < StandardError; end
 
+    # The connection to the server ended without a close: the server went
+    # away, or the network did. The client reconnects.
+    class ConnectionLost < StandardError; end
+
     # Opens connections as the endpoint it wraps does, and keeps the last
     # socket it opened so that the watchdog can close it outright.
     class Dialer < SimpleDelegator
@@ -319,13 +323,19 @@ module Socket2Me
     end
 
     # Serves requests until the connection ends. Raises NoAnswer when the
-    # watchdog gave up on the server, and Wire::Violation when the server broke
-    # the protocol; either way the client reconnects.
+    # watchdog gave up on the server, ConnectionLost when the connection broke
+    # off, and Wire::Violation when the server broke the protocol; in each case
+    # the client reconnects.
+    #
+    # The reader takes a request body of any size; `receive` turns away one
+    # over @max_request_bytes before any of it is read (see `refuse_large`).
+    # Left to the reader, a body over the limit would be a protocol violation,
+    # and one caller could drop the connection, and every request on it.
     def serve(connection, socket)
       writer = Writer.new(connection)
       ack = ->(total) { writer.control(type: "ack", bytes: total) }
       reader = Wire::Reader.new(connection, envelope_bytes: Wire::REQUEST_ENVELOPE_BYTES,
-                                            body_bytes: @max_request_bytes, ack: ack)
+                                            body_bytes: Float::INFINITY, ack: ack)
       requests = Async::LimitedQueue.new(WAITING_REQUESTS)
       task = Async::Task.current
       silent = false
@@ -339,10 +349,14 @@ module Socket2Me
         close_outright(socket)
       end
       receive(reader, requests, writer)
-    rescue StandardError
-      raise unless silent
+    rescue StandardError => e
+      raise NoAnswer, "nothing heard from the server for #{@silence_seconds} seconds" if silent
+      # A connection that ends, even in the middle of a frame, shows up as an
+      # EOFError (an IOError) from the WebSocket library, and a reset as a
+      # SystemCallError.
+      raise ConnectionLost, "the connection to the server was lost" if e.is_a?(IOError) || e.is_a?(SystemCallError)
 
-      raise NoAnswer, "nothing heard from the server for #{@silence_seconds} seconds"
+      raise
     ensure
       # Cancelling a worker hands nothing on, so no request still in the queue
       # can start on its way out. The server answers those callers itself when
@@ -351,7 +365,7 @@ module Socket2Me
     end
 
     def receive(reader, requests, writer)
-      while (message = reader.read)
+      while (message = reader.read { |envelope| refuse_large(envelope, writer) })
         envelope, body = message
         case envelope["type"]
         when "request"
@@ -375,6 +389,20 @@ module Socket2Me
           puts "Received unknown message type: #{Wire.printable(envelope["type"].inspect)}"
         end
       end
+    end
+
+    # Asked by the reader about each message that announces a body, before any
+    # of it is read. Returns true to have the body read. A request body over
+    # @max_request_bytes is answered with a 413 straight away, and its chunks
+    # are read and thrown away as they arrive. The reply is offered, not
+    # queued, because the reader must never wait for the writer.
+    def refuse_large(envelope, writer)
+      size = envelope["body_bytes"]
+      return true unless envelope["type"] == "request" && size > @max_request_bytes
+
+      puts "Request body too large: #{size} bytes, over local.max_request_bytes (#{@max_request_bytes})".red.bold
+      writer.offer(*error_response(envelope["id"], 413, "request body too large"))
+      false
     end
 
     # If a write fails the connection is dead. Closing the socket ends the read
