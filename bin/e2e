@@ -1,0 +1,471 @@
+#!/usr/bin/env ruby
+# frozen_string_literal: true
+
+# End-to-end check: the real client and the real server, talking over real
+# sockets, with a stand-in local app behind the client.
+#
+#   bin/e2e                   uses the server checkout at ../socket2me-server
+#   bin/e2e PATH_TO_SERVER    uses the one at PATH_TO_SERVER
+#
+# The server picks the tunnel from the first label of a three-label host, so
+# the client needs a name of that shape that resolves to this machine. This
+# uses <username>.lvh.me, a public name that resolves to 127.0.0.1, so the run
+# needs working DNS. (Nothing leaves the machine: only the lookup does.)
+#
+# What this catches that `rake test` in either repository cannot, because each
+# suite plays the other side with a stand-in:
+#   - the client and the server disagreeing about the protocol, or their two
+#     copies of lib/wire.rb drifting apart
+#   - bytes changed anywhere between the caller and the local app, either way
+#   - the local app being told the caller is local (the request really does
+#     arrive from 127.0.0.1, so only the headers can say otherwise)
+#   - the client failing to answer the server's pings: the server here drops a
+#     client that is silent for four seconds, and the run lasts longer
+#   - a refused path reaching the local app, or any request reaching the decoy
+#   - reconnecting after the server restarts, standing down when another
+#     client takes the tunnel, and leaving cleanly on Ctrl-C and on TERM
+#   - over a slow link, a body in either direction that takes longer to cross
+#     than the server's silence limit, with pings and acks still getting
+#     through, so the tunnel stays up
+#   - a link that goes dark while the client is sending: the client must give
+#     up on the connection by itself and reconnect
+#   - a burst of 100 requests at once, all answered
+
+require "digest"
+require "json"
+require "net/http"
+require "resolv"
+require "socket"
+require "tempfile"
+require "yaml"
+
+CLIENT_DIR = File.expand_path("..", __dir__)
+SERVER_DIR = File.expand_path(ARGV[0] || "../socket2me-server", CLIENT_DIR)
+abort "no socket2me-server checkout at #{SERVER_DIR}" unless File.exist?(File.join(SERVER_DIR, "config.ru"))
+
+USER = "k7x2pq9wz3ma"
+# Two more users, each with a client of its own behind a relay.
+SLOW_USER = "m4q9zt2rv8nb"
+STALL_USER = "p2v7xk4ns9dw"
+TOKEN = "e2e-#{rand(36**12).to_s(36)}".freeze
+EVERY_BYTE = (0..255).map(&:chr).join.b
+BIG = Random.new(1).bytes(5 * 1024 * 1024)
+# A body that takes about six seconds to cross the slow link, more than the
+# server's silence limit of four. A pong written between two chunks still
+# waits behind what the kernel holds on the way: the client's send buffer
+# (bounded, see Client::Dialer) and the relay's receive buffer, together
+# about a megabyte when measured on Linux. At this rate that makes it about a
+# second late, well inside the four.
+SLOW_RATE = 1024 * 1024
+SLOW_BODY = Random.new(2).bytes(6 * 1024 * 1024)
+
+# The children run under their own Gemfiles, not whatever this script inherited.
+CLEAN = ENV.keys.grep(/\A(BUNDLE_|RUBYOPT\z|RUBYLIB\z|GEM_)/).to_h { |key| [key, nil] }.freeze
+
+def free_port
+  TCPServer.open("127.0.0.1", 0) { |server| server.addr[1] }
+end
+
+# A small HTTP server that records every request it is sent and answers by
+# path. One is the local app; a second is a decoy that must hear nothing.
+class LocalApp
+  attr_reader :port
+
+  def initialize
+    @server = TCPServer.new("127.0.0.1", 0)
+    @port = @server.addr[1]
+    @seen = []
+    @lock = Mutex.new
+    Thread.new do
+      loop { Thread.new(@server.accept) { |socket| handle(socket) } }
+    rescue IOError
+      nil
+    end
+  end
+
+  def seen
+    @lock.synchronize { @seen.dup }
+  end
+
+  private
+
+  def handle(socket)
+    line = socket.gets or return
+    headers = []
+    while (header = socket.gets) && header != "\r\n"
+      headers << header.chomp.split(": ", 2)
+    end
+    length = headers.to_h.transform_keys(&:downcase)["content-length"].to_i
+    body = length.positive? ? socket.read(length) : "".b
+    @lock.synchronize { @seen << { line: line.chomp, headers: headers, body: body } }
+    status, extra, payload = answer(line.split[1].split("?").first, line.chomp, headers, body)
+    head = "HTTP/1.1 #{status}\r\n#{extra}Content-Length: #{payload.bytesize}\r\nConnection: close\r\n\r\n"
+    socket.write(head.b + payload.b)
+  rescue IOError, SystemCallError
+    nil
+  ensure
+    socket.close
+  end
+
+  def answer(path, line, headers, body)
+    case path
+    when "/hooks/inspect" then ["200 OK", "Content-Type: application/json\r\n", JSON.dump(line: line, headers: headers)]
+    when "/hooks/echo" then ["200 OK", "Set-Cookie: a=1; Path=/\r\nSet-Cookie: b=2; Path=/\r\nX-Latin: caf\xE9\r\n".b,
+                             body]
+    when "/hooks/big" then ["200 OK", "", BIG]
+    when "/hooks/blob" then ["200 OK", "", SLOW_BODY]
+    when "/hooks/digest" then ["200 OK", "", Digest::SHA256.hexdigest(body)]
+    when "/hooks/slow" then sleep(1) && ["200 OK", "", "slow"]
+    when "/hooks/teapot" then ["418 I'm a teapot", "", "short and stout"]
+    else ["200 OK", "", "ok"]
+    end
+  end
+end
+
+# A TCP relay that stands in for the network between a client and the server.
+# With `rate`, each direction carries at most that many bytes a second. With
+# `dark_after`, the first connection goes dark once the client has sent that
+# many bytes: nothing more is read or passed on either way, and nothing is
+# closed, as when a network drops out under a connection.
+class Relay
+  attr_reader :port
+
+  def initialize(upstream, rate: nil, dark_after: nil)
+    @upstream = upstream
+    @rate = rate
+    @dark_after = dark_after
+    @server = TCPServer.new("127.0.0.1", 0)
+    @port = @server.addr[1]
+    @held = []
+    Thread.new do
+      first = true
+      loop do
+        client = @server.accept
+        upstream = TCPSocket.new("127.0.0.1", @upstream)
+        @held << client << upstream
+        link = { first: first, sent: 0, dark: false }
+        first = false
+        Thread.new { pump(client, upstream, link, outbound: true) }
+        Thread.new { pump(upstream, client, link) }
+      end
+    rescue IOError
+      nil
+    end
+  end
+
+  private
+
+  def pump(from, to, link, outbound: false)
+    until link[:dark]
+      data = from.readpartial(65_536)
+      if outbound && link[:first] && @dark_after
+        link[:sent] += data.bytesize
+        link[:dark] = link[:sent] > @dark_after
+      end
+      break if link[:dark]
+
+      @rate ? trickle(to, data) : to.write(data)
+    end
+  rescue IOError, SystemCallError
+    to.close
+  end
+
+  def trickle(to, data)
+    slice = @rate / 20
+    (0...data.bytesize).step(slice) do |offset|
+      to.write(data.byteslice(offset, slice))
+      sleep 0.05
+    end
+  end
+end
+
+def start_server(port, users_path, log)
+  env = CLEAN.merge("S2M_USERS" => nil, "S2M_USERS_PATH" => users_path, "S2M_PING_SECONDS" => "1",
+                    "S2M_LIVENESS_SECONDS" => "4")
+  pid = Process.spawn(env, "bundle", "exec", "falcon", "serve", "--bind", "http://127.0.0.1:#{port}", "--count", "1",
+                      chdir: SERVER_DIR, out: [log, "a"], err: [log, "a"])
+  100.times do
+    TCPSocket.new("127.0.0.1", port).close
+    return pid
+  rescue Errno::ECONNREFUSED
+    sleep 0.1
+  end
+  abort "the server did not start; see #{log}"
+end
+
+# Starts the real client and returns [pid, path of the file its output goes to].
+def start_client(config, name)
+  file = Tempfile.create(["e2e-#{name}", ".yml"])
+  file.write(config.to_yaml)
+  file.flush
+  output = "#{file.path}.out"
+  pid = Process.spawn(CLEAN, "bundle", "exec", "ruby", "socket2me", "--config", file.path, chdir: CLIENT_DIR,
+                                                                                           out: output, err: output)
+  [pid, output]
+end
+
+def wait_for(seconds)
+  deadline = Process.clock_gettime(Process::CLOCK_MONOTONIC) + seconds
+  until (result = yield)
+    return nil if Process.clock_gettime(Process::CLOCK_MONOTONIC) > deadline
+
+    sleep 0.05
+  end
+  result
+end
+
+def output_of(path)
+  File.exist?(path) ? File.read(path) : ""
+end
+
+def logins(path)
+  output_of(path).scan("Ready for requests!").length
+end
+
+def now
+  Process.clock_gettime(Process::CLOCK_MONOTONIC)
+end
+
+def last_of(text, count)
+  plain = text.gsub(/\e\[[0-9;]*m/, "").gsub(/\s+/, " ")
+  plain.length > count ? plain[-count..] : plain
+end
+
+def exited?(pid)
+  Process.wait(pid, Process::WNOHANG)
+rescue Errno::ECHILD
+  true
+end
+
+def stop(pid)
+  Process.kill("TERM", pid)
+  Process.wait(pid)
+rescue Errno::ESRCH, Errno::ECHILD
+  nil
+end
+
+# One request to the server, as the proxy in front of it would send it: the
+# Host header names the tunnel and X-Forwarded-For carries the caller's address.
+def call(port, path, method: "GET", body: nil, from: "203.0.113.77", headers: {}, user: USER)
+  request = Net::HTTPGenericRequest.new(method, !body.nil?, true, path, { "Host" => "#{user}.lvh.me" }.merge(headers))
+  request["X-Forwarded-For"] = from if from
+  request.body = body if body
+  Net::HTTP.start("127.0.0.1", port, read_timeout: 40) { |http| http.request(request) }
+end
+
+failures = 0
+check = lambda do |name, ok, detail = nil|
+  failures += 1 unless ok
+  puts "#{ok ? "ok  " : "FAIL"} - #{name}#{" (#{detail})" unless ok || detail.nil?}"
+end
+
+unless Resolv.getaddresses("#{USER}.lvh.me").include?("127.0.0.1")
+  abort "#{USER}.lvh.me does not resolve to 127.0.0.1 (no network?), so the client cannot reach a local server"
+end
+
+# Both repositories carry their own copy of these files. A file missing from
+# one side is a difference too; one missing from both is not checked.
+%w[lib/wire.rb lib/limited_framer.rb .rubocop.yml test/wire_test.rb test/limited_framer_test.rb].each do |shared|
+  copies = [CLIENT_DIR, SERVER_DIR].map { |dir| File.join(dir, shared) }.select { |path| File.exist?(path) }
+  next if copies.empty?
+
+  same = copies.length == 2 && File.binread(copies[0]) == File.binread(copies[1])
+  check.call("#{shared} is the same file in both repositories", same,
+             copies.length == 2 ? "they differ" : "only in #{copies[0]}")
+end
+
+app = LocalApp.new
+decoy = LocalApp.new
+port = free_port
+users = Tempfile.create(["e2e-users", ".yml"])
+users.write({ "users" => { USER => TOKEN, SLOW_USER => TOKEN, STALL_USER => TOKEN } }.to_yaml)
+users.flush
+server_log = "#{users.path}.server.log"
+server = start_server(port, users.path, server_log)
+# `insecure: true` because this server speaks plain ws://, and the client uses
+# TLS unless told otherwise.
+config = {
+  "username" => USER, "key" => TOKEN, "server" => "lvh.me:#{port}", "insecure" => true,
+  "local" => { "protocol" => "http", "host" => "127.0.0.1", "port" => app.port, "allowed_paths" => ["^/hooks/.*"] }
+}
+children = [server]
+at_exit { children.each { |pid| stop(pid) } }
+
+client, client_out = start_client(config, "first")
+children << client
+ready = wait_for(15) { output_of(client_out).include?("Ready for requests!") }
+check.call("the client logs in to the server", ready, last_of(output_of(client_out), 300))
+abort "cannot continue without a tunnel; server log: #{server_log}" unless ready
+started = Process.clock_gettime(Process::CLOCK_MONOTONIC)
+
+# Two more clients, each behind a relay: one slow link, and one that goes dark
+# after the first megabyte the client sends. The dark one is set going now,
+# since the client needs 45 seconds of silence before it gives up.
+slow_relay = Relay.new(port, rate: SLOW_RATE)
+stall_relay = Relay.new(port, dark_after: 1024 * 1024)
+slow_client, slow_out = start_client(config.merge("username" => SLOW_USER, "server" => "lvh.me:#{slow_relay.port}"),
+                                     "slow")
+stall_client, stall_out = start_client(
+  config.merge("username" => STALL_USER, "server" => "lvh.me:#{stall_relay.port}"), "stall"
+)
+children.push(slow_client, stall_client)
+ready = wait_for(15) { logins(slow_out) == 1 && logins(stall_out) == 1 }
+check.call("clients behind a relay log in too", ready, last_of(output_of(slow_out) + output_of(stall_out), 300))
+stalled_at = now
+Thread.new do
+  call(port, "/hooks/big", user: STALL_USER)
+rescue StandardError
+  nil
+end
+
+# --- one request, there and back ----------------------------------------------
+
+sent = {
+  "X-Custom" => "kept", "Cookie" => "sid=abc", "Forwarded" => "for=127.0.0.1", "X-Real-Ip" => "127.0.0.1",
+  "X-Forwarded-Host" => "evil.example", "Client-Ip" => "127.0.0.1", "Accept" => "text/x-e2e", "User-Agent" => "e2e/1",
+  "Accept-Encoding" => "identity"
+}
+res = call(port, "/hooks/inspect?b=2&a=1&a=3", headers: sent)
+told = res.code == "200" ? JSON.parse(res.body) : {}
+headers = told.fetch("headers", []).to_h { |name, value| [name.downcase, value] }
+check.call("a request reaches the local app and its answer comes back", res.code == "200", res.code)
+check.call("the path and query arrive exactly as sent", told["line"] == "GET /hooks/inspect?b=2&a=1&a=3 HTTP/1.1",
+           told["line"])
+own = headers.values_at("x-custom", "cookie", "accept", "user-agent")
+check.call("the caller's own headers arrive", own == ["kept", "sid=abc", "text/x-e2e", "e2e/1"], headers.inspect)
+check.call("the local app is told the caller's real address", headers["x-forwarded-for"] == "203.0.113.77",
+           headers["x-forwarded-for"].inspect)
+check.call("headers that claim an identity are removed",
+           !headers.keys.intersect?(%w[forwarded x-real-ip x-forwarded-host client-ip]), headers.keys.inspect)
+check.call("the Host header names the local app", headers["host"] == "127.0.0.1:#{app.port}", headers["host"].inspect)
+
+[[nil, "no address from the proxy"], ["127.0.0.1", "a loopback address"],
+ ["10.1.2.3", "a private address"]].each do |from, what|
+  res = call(port, "/hooks/inspect", from: from)
+  seen = JSON.parse(res.body)["headers"].to_h { |name, value| [name.downcase, value] }["x-forwarded-for"]
+  check.call("with #{what} the local app is still told the caller is not local", seen == "192.0.2.1", seen.inspect)
+end
+
+res = call(port, "/hooks/echo", method: "POST", body: EVERY_BYTE * 40,
+                                headers: { "Content-Type" => "application/octet-stream" })
+check.call("a body of every byte value survives both directions", res.body.to_s.b == EVERY_BYTE * 40,
+           "#{res.code}, #{res.body.to_s.bytesize} bytes")
+check.call("repeated response headers stay separate", res.get_fields("set-cookie") == ["a=1; Path=/", "b=2; Path=/"],
+           res.get_fields("set-cookie").inspect)
+check.call("a response header byte above ASCII comes back unchanged", res["x-latin"].to_s.b == "caf\xE9".b,
+           res["x-latin"].inspect)
+
+res = call(port, "/hooks/big")
+check.call("a 5MB response arrives intact", Digest::SHA256.hexdigest(res.body.to_s) == Digest::SHA256.hexdigest(BIG),
+           "#{res.code}, #{res.body.to_s.bytesize} bytes")
+
+res = call(port, "/hooks/teapot")
+check.call("the local app's status is passed on", res.code == "418" && res.body == "short and stout", res.code)
+
+began = Process.clock_gettime(Process::CLOCK_MONOTONIC)
+codes = 8.times.map { Thread.new { call(port, "/hooks/slow").code } }.map(&:value)
+took = Process.clock_gettime(Process::CLOCK_MONOTONIC) - began
+check.call("eight one-second requests are served together", codes == ["200"] * 8 && took < 4,
+           "#{codes.tally} in #{took.round(1)}s")
+
+# --- what must not get through --------------------------------------------------
+
+before = app.seen.length
+refused = ["/admin", "/hooks/../admin", "/hooks/%2e%2e/admin", "/hooks/..;/admin", "/hooks/%3f/../../admin",
+           "//127.0.0.1:#{decoy.port}/hooks/x", "/hooks"]
+codes = refused.map { |path| call(port, path).code }
+check.call("paths outside the allowlist are refused", codes == ["403"] * refused.length, refused.zip(codes).inspect)
+check.call("and none of them reached the local app", app.seen.length == before, app.seen[before..].map do |r|
+  r[:line]
+end.inspect)
+
+# --- a slow link ----------------------------------------------------------------
+
+began = now
+res = call(port, "/hooks/digest", method: "POST", body: SLOW_BODY, user: SLOW_USER)
+took = now - began
+check.call("a request body that takes longer than the silence limit to cross a slow link arrives whole",
+           res.code == "200" && res.body == Digest::SHA256.hexdigest(SLOW_BODY) && took > 4,
+           "#{res.code} in #{took.round(1)}s")
+began = now
+res = call(port, "/hooks/blob", user: SLOW_USER)
+took = now - began
+check.call("so does a response body", res.code == "200" && res.body.to_s.b == SLOW_BODY && took > 4,
+           "#{res.code}, #{res.body.to_s.bytesize} bytes in #{took.round(1)}s")
+check.call("and the slow client was never dropped", logins(slow_out) == 1, last_of(output_of(slow_out), 300))
+
+# --- many at once -----------------------------------------------------------------
+
+codes = 100.times.map { Thread.new { call(port, "/hooks/ok").code } }.map(&:value)
+check.call("a burst of 100 requests at once is answered in full", codes.all?("200"), codes.tally.inspect)
+
+# --- staying connected ----------------------------------------------------------
+
+wait_for(6) { Process.clock_gettime(Process::CLOCK_MONOTONIC) - started > 5.5 }
+res = call(port, "/hooks/ok")
+check.call("the client is still connected after the server's silence limit", res.code == "200", res.code)
+
+# --- a second client takes the tunnel -------------------------------------------
+
+second, second_out = start_client(config, "second")
+children << second
+wait_for(15) { output_of(second_out).include?("Ready for requests!") }
+gone = wait_for(5) { exited?(client) }
+check.call("the first client stands down when a second logs in",
+           gone && output_of(client_out).include?("replaced by a newer connection"),
+           last_of(output_of(client_out), 200))
+res = call(port, "/hooks/ok")
+check.call("the second client serves requests", res.code == "200", res.code)
+
+# --- a link that goes dark -------------------------------------------------------
+
+back = wait_for(60 - (now - stalled_at)) { logins(stall_out) >= 2 }
+res = back ? call(port, "/hooks/ok", user: STALL_USER).code : "no second login"
+check.call("a client whose link goes dark mid-response gives up on it and reconnects",
+           res == "200" && output_of(stall_out).include?("nothing heard from the server"),
+           "#{res}: #{last_of(output_of(stall_out), 300)}")
+
+# What Docker, systemd and a plain `kill` send.
+Process.kill("TERM", stall_client)
+left = wait_for(5) { exited?(stall_client) }
+check.call("TERM ends the client promptly", left && output_of(stall_out).include?("Later, tater!"),
+           last_of(output_of(stall_out), 200))
+stop(slow_client)
+
+# --- the server restarts --------------------------------------------------------
+
+stop(server)
+children.delete(server)
+res = begin
+  call(port, "/hooks/ok").code
+rescue SystemCallError
+  "refused"
+end
+check.call("with the server down nothing answers", res == "refused", res)
+server = start_server(port, users.path, server_log)
+children << server
+back = wait_for(20) { output_of(second_out).scan("Ready for requests!").length >= 2 }
+res = back ? call(port, "/hooks/ok").code : "no tunnel"
+check.call("the client reconnects by itself when the server returns", res == "200", res)
+
+# --- leaving --------------------------------------------------------------------
+
+Process.kill("INT", second)
+left = wait_for(5) { exited?(second) }
+check.call("Ctrl-C ends the client promptly", left && output_of(second_out).include?("Later, tater!"),
+           last_of(output_of(second_out), 200))
+res = call(port, "/hooks/ok")
+check.call("with no client the server answers 503", res.code == "503", res.code)
+
+wrong, wrong_out = start_client(config.merge("key" => "not-the-token"), "wrong")
+children << wrong
+left = wait_for(15) { exited?(wrong) }
+check.call("a wrong token is refused and the client does not keep trying",
+           left && output_of(wrong_out).include?("Authorization failed"), last_of(output_of(wrong_out), 200))
+
+check.call("the decoy heard nothing at all", decoy.seen.empty?, decoy.seen.inspect)
+errors = output_of(server_log).lines.grep(/ERROR|Exception|Traceback/)
+check.call("the server logged no errors", errors.empty?, errors.first(3).join)
+
+puts failures.zero? ? "\nall checks passed" : "\n#{failures} check(s) FAILED\nserver log: #{server_log}"
+exit(failures.zero? ? 0 : 1)

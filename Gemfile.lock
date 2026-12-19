@@ -22,21 +22,15 @@ GEM
       protocol-http (~> 0.34)
       protocol-rack (~> 0.7)
       protocol-websocket (~> 0.17)
-    base64 (0.3.0)
-    bigdecimal (3.3.1)
+    bundler-audit (0.9.3)
+      bundler (>= 1.2.0)
+      thor (~> 1.0)
     colorize (1.1.0)
     console (1.37.0)
       fiber-annotation
       fiber-local (~> 1.1)
       json
-    faraday (2.14.0)
-      faraday-net_http (>= 2.0, < 3.5)
-      json
-      logger
-    faraday-multipart (1.2.0)
-      multipart-post (~> 2.0)
-    faraday-net_http (3.4.1)
-      net-http (>= 0.5.0)
+    drb (2.3.0)
     fiber-annotation (0.2.0)
     fiber-local (1.1.0)
       fiber-storage
@@ -47,23 +41,19 @@ GEM
     io-stream (0.14.0)
       openssl (>= 3.3)
     json (2.21.2)
-    language_server-protocol (3.17.0.5)
+    language_server-protocol (3.17.0.6)
     lint_roller (1.1.0)
-    logger (1.7.0)
-    multipart-post (2.4.1)
-    net-http (0.7.0)
-      uri
-    oj (3.16.12)
-      bigdecimal (>= 3.0)
-      ostruct (>= 0.2)
+    minitest (6.1.0)
+      drb (~> 2.0)
+      prism (>= 1.5, < 3)
     openssl (4.0.2)
     optparse (0.8.0)
-    ostruct (0.6.3)
-    parallel (1.27.0)
-    parser (3.3.10.0)
+    parallel (2.3.0)
+    parser (3.3.14.0)
       ast (~> 2.4.1)
       racc
-    prism (1.6.0)
+    prism (2.3.0)
+    prism (2.3.0-arm64-darwin)
     protocol-hpack (1.5.1)
     protocol-http (0.71.0)
     protocol-http1 (0.41.0)
@@ -71,7 +61,7 @@ GEM
     protocol-http2 (0.28.0)
       protocol-hpack (~> 1.4)
       protocol-http (~> 0.62)
-    protocol-rack (0.23.0)
+    protocol-rack (0.23.1)
       console (~> 1.0)
       io-stream (>= 0.10)
       protocol-http (~> 0.58)
@@ -80,43 +70,48 @@ GEM
     protocol-websocket (0.21.2)
       protocol-http (~> 0.2)
     racc (1.8.1)
-    rack (3.2.7)
+    rack (3.2.9)
     rainbow (3.1.1)
-    regexp_parser (2.11.3)
-    rubocop (1.81.7)
-      json (~> 2.3)
+    rake (13.4.2)
+    regexp_parser (2.13.4)
+    rubocop (1.93.0)
+      json (>= 2.3)
       language_server-protocol (~> 3.17.0.2)
       lint_roller (~> 1.1.0)
-      parallel (~> 1.10)
+      parallel (>= 1.10)
       parser (>= 3.3.0.2)
       rainbow (>= 2.2.2, < 4.0)
-      regexp_parser (>= 2.9.3, < 3.0)
-      rubocop-ast (>= 1.47.1, < 2.0)
+      regexp_parser (>= 2.11.3, < 3.0)
+      rubocop-ast (>= 1.54.0, < 2.0)
       ruby-progressbar (~> 1.7)
       unicode-display_width (>= 2.4.0, < 4.0)
-    rubocop-ast (1.47.1)
+    rubocop-ast (1.54.0)
+      ast (~> 2.4)
       parser (>= 3.3.7.2)
-      prism (~> 1.4)
+      prism (>= 1.7)
+      racc
     ruby-progressbar (1.13.0)
-    unicode-display_width (3.2.0)
-      unicode-emoji (~> 4.1)
-    unicode-emoji (4.2.0)
-    uri (1.1.0)
+    thor (1.5.0)
+    unicode-display_width (3.3.0)
+      unicode-emoji (~> 4.3)
+    unicode-emoji (4.3.0)
 
 PLATFORMS
   arm64-darwin-24
   ruby
 
 DEPENDENCIES
-  async (~> 2.34)
+  async (~> 2.38)
   async-websocket
-  base64
+  bundler-audit
   colorize
-  faraday
-  faraday-multipart
-  oj
+  minitest
   optparse
+  rake
   rubocop
+
+RUBY VERSION
+  ruby 4.0.10
 
 BUNDLED WITH
   4.0.17

@@ -1,0 +1,21 @@
+# Dependabot opens a pull request when something this client runs on has a new
+# release. Security fixes are raised as soon as they are published, whatever the
+# schedule below says, once "Dependabot security updates" is switched on in the
+# repository settings.
+version: 2
+updates:
+  # Gems, from Gemfile.lock. One pull request a week for routine updates.
+  - package-ecosystem: bundler
+    directory: /
+    schedule:
+      interval: weekly
+    groups:
+      gems:
+        patterns:
+          - "*"
+
+  # The actions used by .github/workflows.
+  - package-ecosystem: github-actions
+    directory: /
+    schedule:
+      interval: weekly

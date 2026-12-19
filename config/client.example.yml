@@ -1,24 +1,32 @@
-# A user account (username and key) needs to be configured on the socket2me server.
-# See https://github.com/postpostmodern/socket2me-server/blob/main/config/server.example.yml
-username: jason
+# Your username and token (`key`) come from the server’s admin. These are
+# placeholders. Every option is described in the README.
+username: k7x2pq9wz3ma
 key: supersecretkey
 server: socket2me.dev
+# Only for a server of your own without TLS: sends the token in the clear.
+# insecure: true
 
-# Configure these options to match your locally hosted app.
-# Requests to the socket2me server will be forwarded accordingly.
+# The local app that requests are forwarded to.
 local:
   protocol: https
   host: api.lvh.me
   port: 3000
-  # As a security measure, it's a good idea to restrict the paths that are accessible.
-  # Add as many regex patterns to this array as you like.
-  # Reserved: /up is the server's own health check and is never forwarded — a
-  # pattern that matches it will not reach your local app.
+  # Regular expressions, each matched from the start of the path. List only
+  # what must be reachable: ^/.* would expose every path to the internet.
+  # Each is a prefix, so / alone allows everything; end one with $ to match a
+  # whole path.
+  # /up and /ws never reach the local app.
   allowed_paths:
     - ^/webhooks/.*
-  # If your local app is accessible via https using a self-signed certificate, you
-  #   might need to set ssl verification to false.
-  # You can also pass any other options that Faraday's ssl option accepts
-  # See: https://lostisland.github.io/faraday/#/customization/ssl-options
+  # For a self-signed certificate. The only other option is ca_file.
   ssl:
     verify: false
+  # true sends X-Forwarded-Host and X-Forwarded-Proto, for apps that build
+  # absolute URLs.
+  forward_host: false
+  # Optional limits, shown with their defaults:
+  # timeout: 30
+  # open_timeout: 5
+  # max_concurrent_requests: 10
+  # max_response_bytes: 16777216 # 16MB
+  # max_request_bytes: 16777216  # 16MB
