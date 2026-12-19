@@ -15,9 +15,7 @@ You can use the public server at socket2me.dev, but you’ll have to contact me
 
 ## Installation
 
-Needs Bundler and the Ruby named in `.ruby-version`, or a later 4.0.x. rbenv and frum read that
-file; mise reads `mise.toml`, which names the same version. With an older Ruby, Bundler stops
-and says which one it wants.
+Needs Bundler and the Ruby named in `.ruby-version`, or a later 4.0.x.
 
 ```bash
 git clone https://github.com/postpostmodern/socket2me.git

@@ -1,5 +1,3 @@
 [tools]
-# The Ruby this client is run and tested with: the same version as
-# .ruby-version (which rbenv and frum read) and as the server’s Dockerfile.
-# CI fails when they differ, so change them together.
+# The same version as .ruby-version and the Gemfile; CI checks.
 ruby = "4.0.10"
