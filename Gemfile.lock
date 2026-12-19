@@ -110,5 +110,8 @@ DEPENDENCIES
   rake
   rubocop
 
+RUBY VERSION
+  ruby 4.0.10
+
 BUNDLED WITH
   4.0.17

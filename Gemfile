@@ -2,6 +2,9 @@
 
 source "https://rubygems.org"
 
+# The floor: the version in .ruby-version, or a later 4.0.x.
+ruby "~> 4.0.10"
+
 gem "async", "~> 2.38"
 gem "async-websocket"
 gem "colorize"

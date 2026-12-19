@@ -23,9 +23,18 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
+      # rbenv and frum read .ruby-version, mise reads mise.toml, and Bundler
+      # checks the Gemfile’s floor. They have to agree.
+      - name: One Ruby version in .ruby-version, mise.toml and the Gemfile
+        run: |
+          file=$(tr -d '[:space:]' < .ruby-version)
+          pinned=$(sed -n 's/^ruby = "\(.*\)"$/\1/p' mise.toml)
+          floor=$(sed -n 's/^ruby "~> \(.*\)"$/\1/p' Gemfile)
+          echo ".ruby-version: ${file:-none}, mise.toml: ${pinned:-none}, Gemfile: ~> ${floor:-none}"
+          test -n "$file" && test "$file" = "$pinned" && test "$file" = "$floor"
+      # No ruby-version here: the action installs the Ruby named in .ruby-version.
       - uses: ruby/setup-ruby@d04e0ade5751d863a3a446549819cebffb0a6973 # v1.349.0
         with:
-          ruby-version: "4.0"
           bundler-cache: true
       - name: Unit tests
         run: bundle exec rake test
@@ -42,9 +51,9 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
+      # No ruby-version here: the action installs the Ruby named in .ruby-version.
       - uses: ruby/setup-ruby@d04e0ade5751d863a3a446549819cebffb0a6973 # v1.349.0
         with:
-          ruby-version: "4.0"
           bundler-cache: true
       # A change to the protocol is made in both repositories on branches with
       # the same name, so use the server’s branch of that name when there is
@@ -59,5 +68,13 @@ jobs:
           cd ../socket2me-server
           bundle config set --local without development
           bundle install --jobs 4
+      # When the server moves to a new Ruby, this fails until the client’s
+      # three files follow.
+      - name: The pinned Ruby is the one the server’s image is built from
+        run: |
+          image=$(sed -n 's/^FROM .*ruby:\([0-9][0-9.]*\).*/\1/p' ../socket2me-server/Dockerfile | head -n 1)
+          file=$(tr -d '[:space:]' < .ruby-version)
+          echo "server Dockerfile: ${image:-none}, .ruby-version: ${file:-none}"
+          test -n "$image" && test "$image" = "$file"
       - name: The real client and the real server over real sockets
         run: bin/e2e ../socket2me-server

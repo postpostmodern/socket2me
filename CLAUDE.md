@@ -23,6 +23,9 @@ bundle exec rubocop          # lint
   and `.rubocop.yml`, which `bin/e2e` compares, and `test/wire_test.rb` and
   `test/limited_framer_test.rb`. Change both copies, on branches of the same name: CI here
   fetches the server’s branch with this branch’s name.
+- **One Ruby version, in three places:** `.ruby-version`, `mise.toml` and the floor in the
+  `Gemfile`. It is the version on the `FROM` line of the server’s `Dockerfile`. CI fails when
+  any of them differs, so change all three when the server moves to a new Ruby.
 - **`lib/wire.rb` is the protocol**: the message format and the size limits, described at the
   top of the file, and the version number both sides check at login.
 - One reactor thread runs everything as fibers (see the comment on `Socket2Me::Client`).

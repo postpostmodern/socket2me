@@ -1,6 +1,13 @@
 #!/usr/bin/env ruby
 # frozen_string_literal: true
 
+# Bundler loads the gem versions in Gemfile.lock. It refuses a Ruby older than
+# the Gemfile allows, and gems that are not installed; say why and stop.
+begin
+  require "bundler/setup"
+rescue Bundler::BundlerError => e
+  abort e.message
+end
 require_relative "lib/client"
 require "optparse"
 
